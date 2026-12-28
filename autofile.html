@@ -1,0 +1,365 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { height: 100%; overflow: hidden; }
+    body {
+      font-family: system-ui, -apple-system, "Microsoft YaHei", sans-serif;
+      font-size: 12px; color: #c9d1d9; background: transparent;
+      padding: 6px 8px; display: flex; flex-direction: column; gap: 6px;
+    }
+    .field { display: flex; flex-direction: column; gap: 2px; }
+    .cap { color: #8b949e; font-size: 11px; }
+    input[type=text] {
+      width: 100%; padding: 4px 6px; outline: none;
+      background: #0d1117; border: 1px solid #30363d; border-radius: 4px;
+      color: #c9d1d9; font-size: 12px; font-family: Consolas, "Courier New", monospace;
+    }
+    input[type=text]:focus { border-color: #2dd4bf; }
+
+    .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+
+    .switch { display: flex; align-items: center; gap: 6px; cursor: pointer; user-select: none; }
+    .switch input { display: none; }
+    .slider {
+      position: relative; width: 30px; height: 16px;
+      background: #30363d; border-radius: 8px; transition: background .15s;
+    }
+    .slider::after {
+      content: ""; position: absolute; top: 2px; left: 2px; width: 12px; height: 12px;
+      border-radius: 50%; background: #8b949e; transition: transform .15s, background .15s;
+    }
+    .switch input:checked + .slider { background: rgba(45, 212, 191, .25); }
+    .switch input:checked + .slider::after { transform: translateX(14px); background: #2dd4bf; }
+
+    .btn {
+      padding: 4px 12px; cursor: pointer;
+      background: #161b22; border: 1px solid #30363d; border-radius: 4px;
+      color: #c9d1d9; font-size: 12px;
+    }
+    .btn:hover { border-color: #2dd4bf; color: #2dd4bf; }
+    .btn:disabled { opacity: .5; cursor: default; border-color: #30363d; color: #8b949e; }
+
+    .status {
+      font-size: 11px; color: #484f58; min-height: 30px; line-height: 15px;
+      font-family: Consolas, monospace; word-break: break-all; overflow: hidden;
+    }
+    .status.ok  { color: #3fb950; }
+    .status.err { color: #f85149; }
+    .status.run { color: #d29922; }
+  </style>
+</head>
+<body>
+  <div class="field">
+    <label class="cap" for="folder">文件夹位置</label>
+    <input type="text" id="folder" placeholder="D:\Games\" spellcheck="false" autocomplete="off">
+  </div>
+  <div class="field">
+    <label class="cap" for="suffix">自运行文件后缀</label>
+    <input type="text" id="suffix" placeholder=".mp4 或 .exe" spellcheck="false" autocomplete="off">
+  </div>
+  <div class="row">
+    <label class="switch">
+      <input type="checkbox" id="sw">
+      <span class="slider"></span>
+      <span>自运行</span>
+    </label>
+    <button class="btn" id="btnClear">清空文件</button>
+  </div>
+  <div class="status" id="status">未开启自运行</div>
+
+  <script>
+    // ═══════════════════════════ 常量 / 状态 ═══════════════════════════
+    const nodeId   = new URLSearchParams(location.search).get('nodeId') || ''
+    const NODE_TYPE = 'autoFileRunner.autofile'     // pluginId.nodeId（nodeId 全小写）
+    const SCAN_INTERVAL_MS  = 3000    // 扫描间隔
+    const PENDING_TTL_MS    = 30000   // 已申请运行却迟迟没有 execute 时，放弃暂存结果
+    const BRIDGE_TIMEOUT_MS = 30000
+
+    const $folder = document.getElementById('folder')
+    const $suffix = document.getElementById('suffix')
+    const $sw     = document.getElementById('sw')
+    const $clear  = document.getElementById('btnClear')
+    const $status = document.getElementById('status')
+
+    let runId = null
+    let busy = false            // 正在执行（防重入）
+    let execToken = 0           // 执行令牌：被 reset 后，旧的异步回调不再产生输出
+
+    let globalAutoOn = false    // 工具栏全局自动化开关
+    let autoEnabled  = false    // 节点自运行开关
+
+    let pendingData = null      // 已扫描到、等待框架 node:execute 的文件 {name, path}
+    let pendingAt = 0
+    let scanTimerId = null
+    let scanning = false
+    let scanGen = 0             // 扫描代次：重启定时器后，旧的扫描结果作废
+
+    let clearing = false
+    let debounceId = null
+
+    // ═══════════════════════════ 小工具 ═══════════════════════════
+    const getFolder = () => $folder.value.trim()
+    const getSuffix = () => $suffix.value.trim()
+
+    function setStatus(text, cls) {
+      $status.className = 'status' + (cls ? ' ' + cls : '')
+      $status.textContent = text
+      $status.title = text
+    }
+
+    // 把 run_python 的响应体统一成 {found, name, path, message, error}
+    function parseResult(body) {
+      if (!body) return { error: 'Python 没有返回内容' }
+      if (body.error) return { error: String(body.error) }
+      const m = body.meta
+      if (!m) return { error: 'Python 返回缺少 meta 信息（请确认框架支持 BridgeResult）' }
+      return {
+        found:   !!m.found,
+        name:    m.name || '',
+        path:    m.path || '',
+        message: m.message || '',
+        error:   m.error ? String(m.error) : '',
+      }
+    }
+
+    // 扫描轮询：直接 fetch，不走 postMessage 桥（官方自动化节点的做法）
+    async function fetchPython(inputs) {
+      const r = await fetch('/api/plugins/run-python', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ node_type: NODE_TYPE, inputs }),
+      })
+      let body = null
+      try { body = await r.json() } catch (e) { /* 下面统一处理 */ }
+      if (!r.ok && !(body && body.error)) throw new Error('接口异常（HTTP ' + r.status + '）')
+      return parseResult(body)
+    }
+
+    // 记录 / 清空：走 node:request（run_python）桥，封装成 Promise
+    const bridgeReqs = new Map()
+    let reqSeq = 0
+    function bridgePython(inputs) {
+      return new Promise((resolve, reject) => {
+        const requestId = 'rq_autofile_' + (++reqSeq)
+        const timer = setTimeout(() => {
+          bridgeReqs.delete(requestId)
+          reject(new Error('Python 调用超时'))
+        }, BRIDGE_TIMEOUT_MS)
+        bridgeReqs.set(requestId, { resolve, timer })
+        window.parent.postMessage({
+          type: 'node:request', nodeId, action: 'run_python', requestId,
+          params: { node_type: NODE_TYPE, inputs },
+        }, '*')
+      })
+    }
+
+    // ═══════════════════════════ 自动扫描 ═══════════════════════════
+    function updateScanTimer() {
+      if (scanTimerId) { clearInterval(scanTimerId); scanTimerId = null }
+      scanning = false
+      scanGen++
+
+      if (globalAutoOn && autoEnabled) {
+        if (!getFolder()) { setStatus('✗ 请填写文件夹位置', 'err'); return }
+        if (!getSuffix()) { setStatus('✗ 请填写后缀，例如 .mp4', 'err'); return }
+        setStatus('监控中…', 'run')
+        doDetect()
+        scanTimerId = setInterval(doDetect, SCAN_INTERVAL_MS)
+      } else if (autoEnabled && !globalAutoOn) {
+        setStatus('节点已开启，等待工具栏的全局自动化开关', '')
+      } else {
+        setStatus('未开启自运行', '')
+      }
+    }
+
+    function doDetect() {
+      if (scanning || busy || !globalAutoOn || !autoEnabled) return
+      if (pendingData !== null) {
+        // 已申请运行但迟迟没有 execute：超时后放弃，让下一轮重新扫描
+        if (Date.now() - pendingAt > PENDING_TTL_MS) pendingData = null
+        else return
+      }
+      const gen = scanGen
+      scanning = true
+      fetchPython({ mode: 'scan', folder: getFolder(), suffix: getSuffix() })
+        .then(res => {
+          if (gen !== scanGen) return                    // 配置/开关已变，结果作废
+          scanning = false
+          if (busy || pendingData !== null || !globalAutoOn || !autoEnabled) return
+          if (res.error) { setStatus('✗ ' + res.error, 'err'); return }
+          if (res.found) {
+            pendingData = { name: res.name, path: res.path }
+            pendingAt = Date.now()
+            setStatus('发现：' + res.name + '，请求运行…', 'run')
+            window.parent.postMessage({ type: 'node:request:run', nodeId }, '*')
+          } else {
+            setStatus(res.message || '监控中，暂无新文件', 'run')
+          }
+        })
+        .catch(e => {
+          if (gen !== scanGen) return
+          scanning = false
+          setStatus('✗ 扫描失败：' + (e.message || e), 'err')
+        })
+    }
+
+    function onConfigChanged() {
+      clearTimeout(debounceId)
+      debounceId = setTimeout(() => { pendingData = null; updateScanTimer() }, 500)
+    }
+
+    // ═══════════════════════════ 执行（node:execute） ═══════════════════════════
+    function finishOutput(token, rid, outputs) {
+      if (token !== execToken) return
+      busy = false
+      window.parent.postMessage({ type: 'node:output', nodeId, runId: rid, outputs }, '*')
+    }
+
+    function reportError(token, rid, text) {
+      if (token !== execToken) return
+      busy = false
+      setStatus('✗ ' + text, 'err')
+      window.parent.postMessage({ type: 'node:error', nodeId, runId: rid, error: text }, '*')
+    }
+
+    async function handleExecute(token, rid) {
+      try {
+        const folder = getFolder(), suffix = getSuffix()
+        if (!folder) throw new Error('请填写文件夹位置')
+        if (!suffix) throw new Error('请填写后缀，例如 .mp4')
+
+        // 自动触发的执行：确认 scan 阶段选中的文件；其余（手动运行）：让 Python 自己挑下一个
+        let name = ''
+        if (autoEnabled && globalAutoOn && pendingData !== null) name = pendingData.name
+        pendingData = null
+
+        setStatus('处理中…', 'run')
+        const res = await bridgePython({ mode: 'commit', folder, suffix, name })
+        if (token !== execToken) return
+        if (res.error) throw new Error(res.error)
+
+        if (!res.found) {
+          setStatus(res.message || '没有未处理的文件，已跳过', 'run')
+          finishOutput(token, rid, { '__skip__': true })
+          return
+        }
+        setStatus('已输出：' + res.name, 'ok')
+        finishOutput(token, rid, { path: res.path })
+      } catch (e) {
+        reportError(token, rid, e.message || String(e))
+      }
+    }
+
+    // ═══════════════════════════ 按钮 / 输入事件 ═══════════════════════════
+    $folder.addEventListener('input', onConfigChanged)
+    $suffix.addEventListener('input', onConfigChanged)
+
+    $sw.addEventListener('change', () => {
+      autoEnabled = $sw.checked
+      pendingData = null
+      updateScanTimer()
+    })
+
+    $clear.addEventListener('click', async () => {
+      if (clearing) return
+      const folder = getFolder()
+      if (!folder) { setStatus('✗ 请填写文件夹位置', 'err'); return }
+      clearing = true
+      $clear.disabled = true
+      pendingData = null          // done.json 变了，之前暂存的结果不再可靠
+      try {
+        const res = await bridgePython({ mode: 'clear', folder, suffix: getSuffix() })
+        if (res.error) setStatus('✗ ' + res.error, 'err')
+        else setStatus('已清空 done.json', 'ok')
+      } catch (e) {
+        setStatus('✗ ' + (e.message || e), 'err')
+      } finally {
+        clearing = false
+        $clear.disabled = false
+      }
+    })
+
+    // ═══════════════════════════ 框架消息 ═══════════════════════════
+    window.addEventListener('message', (ev) => {
+      const msg = ev.data
+      if (!msg || msg.nodeId !== nodeId) return
+
+      switch (msg.type) {
+        case 'node:init':
+          break
+
+        case 'node:automation:global-state':
+          globalAutoOn = !!msg.enabled
+          if (!globalAutoOn) pendingData = null
+          updateScanTimer()
+          break
+
+        case 'node:execute': {
+          if (busy) break
+          busy = true
+          runId = msg.runId
+          const token = ++execToken
+          handleExecute(token, msg.runId)
+          break
+        }
+
+        // 框架丢弃了我们的运行请求：必须清空暂存，否则节点会永久停止扫描
+        case 'node:request:run:rejected':
+          pendingData = null
+          if (msg.reason === 'busy') setStatus('工作流运行中，稍后自动重试…', 'run')
+          break
+
+        case 'node:response': {
+          if (msg.action !== 'run_python') break
+          const req = bridgeReqs.get(msg.requestId)
+          if (!req) break
+          bridgeReqs.delete(msg.requestId)
+          clearTimeout(req.timer)
+          req.resolve(parseResult(msg.result))
+          break
+        }
+
+        case 'node:serialize':
+          window.parent.postMessage({
+            type: 'node:serialized', nodeId,
+            state: { folder: $folder.value, suffix: $suffix.value, autoEnabled },
+          }, '*')
+          break
+
+        case 'node:restore': {
+          const s = msg.state || {}
+          if (typeof s.folder === 'string') $folder.value = s.folder
+          if (typeof s.suffix === 'string') $suffix.value = s.suffix
+          // 自运行开关加载后一律为关闭，需要用户手动打开（避免一打开工作流就自动跑）
+          autoEnabled = false
+          $sw.checked = false
+          pendingData = null
+          updateScanTimer()
+          break
+        }
+
+        case 'node:reset:execution':
+          execToken++
+          busy = false
+          break
+
+        case 'node:reset:ui':
+          execToken++
+          busy = false
+          pendingData = null
+          autoEnabled = false
+          $sw.checked = false
+          updateScanTimer()
+          break
+      }
+    })
+
+    // ═══════════════════════════ 启动 ═══════════════════════════
+    window.parent.postMessage({ type: 'node:ready', nodeId }, '*')
+    updateScanTimer()
+  </script>
+</body>
+</html>

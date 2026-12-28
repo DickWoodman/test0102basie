@@ -1,0 +1,24 @@
+{
+  "id": "autoFileRunner",
+  "name": "自运行文件",
+  "version": "1.0.0",
+  "author": "",
+  "description": "监控指定文件夹，发现带指定后缀的新文件后自动触发工作流，并把文件路径输出给下游。",
+  "category": "文件工具",
+
+  "nodes": [
+    {
+      "id": "autofile",
+      "renderer": "iframe",
+      "ui_entry": "autofile.html",
+      "iframe_width": 320,
+      "iframe_height": 200,
+      "sandbox": "allow-scripts allow-same-origin"
+    }
+  ],
+
+  "ui": {
+    "renderer": "iframe",
+    "sandbox": "allow-scripts allow-same-origin"
+  }
+}

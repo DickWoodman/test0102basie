@@ -1,0 +1,23 @@
+{
+  "node_id": "autofile",
+  "display_name": "自运行文件节点",
+  "description": "监控文件夹，发现带指定后缀且未处理过的文件后自动触发工作流，输出文件完整路径；已输出的文件名记录在该文件夹的 done.json 中，避免重复。",
+  "ui_timeout": 300,
+
+  "executor": {
+    "type": "python",
+    "module": "nodes",
+    "class": "AutoFileNode"
+  },
+
+  "inputs": [],
+  "widget_inputs": [],
+
+  "outputs": [
+    {
+      "name": "path",
+      "type": "string",
+      "label": "文件路径"
+    }
+  ]
+}
